@@ -11,11 +11,16 @@ import (
 	"github.com/spf13/viper"
 )
 
-// PKCS11PINEnvVar is the environment variable the PKCS#11 signing backend
-// reads its token PIN from. It is intentionally not bound through viper or
-// stored on Config so it never round-trips through YAML/mapstructure or gets
-// logged as part of a config dump.
+// PKCS11PINEnvVar is the environment variable the primary (intent) signer's
+// PKCS#11 backend reads its token PIN from. It is intentionally not bound
+// through viper or stored on Config so it never round-trips through
+// YAML/mapstructure or gets logged as part of a config dump.
 const PKCS11PINEnvVar = "ATTESTOR_ATTESTOR_PKCS11_PIN"
+
+// TxSignerPKCS11PINEnvVar is the equivalent PIN environment variable for the
+// optional tx_signer PKCS#11 backend. Kept separate from PKCS11PINEnvVar so
+// the two signers can use different tokens/PINs.
+const TxSignerPKCS11PINEnvVar = "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_PIN"
 
 func parseCSV(input string) []string {
 	parts := strings.Split(input, ",")
@@ -122,6 +127,16 @@ type Config struct {
 		UseOracleTimestamp  bool           `mapstructure:"use_oracle_timestamp"`
 		Guardian            GuardianConfig `mapstructure:"guardian"`
 
+		// TxSigner optionally configures a separate signing identity used only
+		// to sign/send the on-chain publish transaction (the relayer account).
+		// When its SigningBackend is empty, the primary signer (PrivateKey/
+		// SigningBackend/PKCS11 above) is reused for tx-sending too — today's
+		// behavior, so this is fully backward compatible. The on-chain registry
+		// contract authorizes by the EIP-712 intent signer address, not by
+		// msg.sender, so the tx_signer account needs no on-chain authorization,
+		// only native gas funds.
+		TxSigner SignerConfig `mapstructure:"tx_signer"`
+
 		// FetchedPriceMethodology and FetchedWindowSize are populated at startup
 		// from the oracle contract, not read from config files/env.
 		FetchedPriceMethodology string `mapstructure:"-"`
@@ -212,6 +227,16 @@ func Init(configPath string) (*Config, error) {
 	v.BindEnv("attestor.pkcs11.key_id", "ATTESTOR_ATTESTOR_PKCS11_KEY_ID")
 	v.BindEnv("attestor.pkcs11.max_sessions", "ATTESTOR_ATTESTOR_PKCS11_MAX_SESSIONS")
 	// Deliberately no BindEnv for the PKCS#11 PIN: see PKCS11PINEnvVar.
+	v.BindEnv("attestor.tx_signer.signing_backend", "ATTESTOR_ATTESTOR_TX_SIGNER_SIGNING_BACKEND")
+	v.BindEnv("attestor.tx_signer.private_key", "ATTESTOR_ATTESTOR_TX_SIGNER_PRIVATE_KEY")
+	v.BindEnv("attestor.tx_signer.pkcs11.module_path", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_MODULE_PATH")
+	v.BindEnv("attestor.tx_signer.pkcs11.token_label", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_TOKEN_LABEL")
+	v.BindEnv("attestor.tx_signer.pkcs11.slot_number", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_SLOT_NUMBER")
+	v.BindEnv("attestor.tx_signer.pkcs11.key_label", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_KEY_LABEL")
+	v.BindEnv("attestor.tx_signer.pkcs11.public_key_label", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_PUBLIC_KEY_LABEL")
+	v.BindEnv("attestor.tx_signer.pkcs11.key_id", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_KEY_ID")
+	v.BindEnv("attestor.tx_signer.pkcs11.max_sessions", "ATTESTOR_ATTESTOR_TX_SIGNER_PKCS11_MAX_SESSIONS")
+	// Deliberately no BindEnv for the tx_signer PKCS#11 PIN: see TxSignerPKCS11PINEnvVar.
 	v.BindEnv("oracle.client_type", "ATTESTOR_ORACLE_CLIENT_TYPE")
 	v.BindEnv("attestor.guardian.default.max_deviation_bips", "ATTESTOR_GUARDIAN_MAX_DEVIATION_BIPS")
 	v.BindEnv("attestor.guardian.default.max_timestamp_age", "ATTESTOR_GUARDIAN_MAX_TIMESTAMP_AGE")
@@ -340,8 +365,21 @@ func Init(configPath string) (*Config, error) {
 
 // validateConfig validates the configuration after loading
 func validateConfig(cfg *Config) error {
-	if err := validateSigningBackend(cfg); err != nil {
+	primarySigner := SignerConfig{
+		SigningBackend: cfg.Attestor.SigningBackend,
+		PrivateKey:     cfg.Attestor.PrivateKey,
+		PKCS11:         cfg.Attestor.PKCS11,
+	}
+	if err := validateSignerConfig("attestor", primarySigner, PKCS11PINEnvVar); err != nil {
 		return err
+	}
+
+	// tx_signer is entirely optional: if its signing_backend is unset, the
+	// primary signer is reused for tx-sending (see keysigner.NewTxSigner).
+	if cfg.Attestor.TxSigner.SigningBackend != "" {
+		if err := validateSignerConfig("attestor.tx_signer", cfg.Attestor.TxSigner, TxSignerPKCS11PINEnvVar); err != nil {
+			return err
+		}
 	}
 
 	if cfg.Oracle.Address == "" {
@@ -380,37 +418,40 @@ func validateConfig(cfg *Config) error {
 	return nil
 }
 
-// validateSigningBackend validates the signing backend configuration and
-// enforces mutual exclusivity between the privatekey and pkcs11 backends.
-func validateSigningBackend(cfg *Config) error {
-	switch cfg.Attestor.SigningBackend {
+// validateSignerConfig validates a SignerConfig (either the primary attestor
+// signer or the optional tx_signer) and enforces mutual exclusivity between
+// the privatekey and pkcs11 backends. prefix identifies the config path in
+// error messages (e.g. "attestor" or "attestor.tx_signer") and pinEnvVar is
+// the environment variable this signer's PKCS#11 PIN is expected in.
+func validateSignerConfig(prefix string, signer SignerConfig, pinEnvVar string) error {
+	switch signer.SigningBackend {
 	case SigningBackendPrivateKey:
-		if cfg.Attestor.PrivateKey == "" {
-			return fmt.Errorf("private key not configured (required when signing_backend=privatekey)")
+		if signer.PrivateKey == "" {
+			return fmt.Errorf("%s: private key not configured (required when signing_backend=privatekey)", prefix)
 		}
 
 	case SigningBackendPKCS11:
-		if cfg.Attestor.PrivateKey != "" {
-			return fmt.Errorf("attestor.private_key must not be set when signing_backend=pkcs11 (mutually exclusive)")
+		if signer.PrivateKey != "" {
+			return fmt.Errorf("%s: private_key must not be set when signing_backend=pkcs11 (mutually exclusive)", prefix)
 		}
-		if cfg.Attestor.PKCS11.ModulePath == "" {
-			return fmt.Errorf("attestor.pkcs11.module_path is required when signing_backend=pkcs11")
+		if signer.PKCS11.ModulePath == "" {
+			return fmt.Errorf("%s: pkcs11.module_path is required when signing_backend=pkcs11", prefix)
 		}
-		if cfg.Attestor.PKCS11.TokenLabel == "" && cfg.Attestor.PKCS11.SlotNumber == nil {
-			return fmt.Errorf("attestor.pkcs11.token_label or slot_number is required when signing_backend=pkcs11")
+		if signer.PKCS11.TokenLabel == "" && signer.PKCS11.SlotNumber == nil {
+			return fmt.Errorf("%s: pkcs11.token_label or slot_number is required when signing_backend=pkcs11", prefix)
 		}
-		if cfg.Attestor.PKCS11.TokenLabel != "" && cfg.Attestor.PKCS11.SlotNumber != nil {
-			return fmt.Errorf("attestor.pkcs11.token_label and slot_number are mutually exclusive")
+		if signer.PKCS11.TokenLabel != "" && signer.PKCS11.SlotNumber != nil {
+			return fmt.Errorf("%s: pkcs11.token_label and slot_number are mutually exclusive", prefix)
 		}
-		if cfg.Attestor.PKCS11.KeyLabel == "" && cfg.Attestor.PKCS11.KeyID == "" {
-			return fmt.Errorf("attestor.pkcs11.key_label or key_id is required when signing_backend=pkcs11")
+		if signer.PKCS11.KeyLabel == "" && signer.PKCS11.KeyID == "" {
+			return fmt.Errorf("%s: pkcs11.key_label or key_id is required when signing_backend=pkcs11", prefix)
 		}
-		if os.Getenv(PKCS11PINEnvVar) == "" {
-			return fmt.Errorf("%s environment variable is required when signing_backend=pkcs11", PKCS11PINEnvVar)
+		if os.Getenv(pinEnvVar) == "" {
+			return fmt.Errorf("%s environment variable is required when %s.signing_backend=pkcs11", pinEnvVar, prefix)
 		}
 
 	default:
-		return fmt.Errorf("invalid signing backend: %s (must be 'privatekey' or 'pkcs11')", cfg.Attestor.SigningBackend)
+		return fmt.Errorf("%s: invalid signing backend: %s (must be 'privatekey' or 'pkcs11')", prefix, signer.SigningBackend)
 	}
 
 	return nil

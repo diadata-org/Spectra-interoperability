@@ -157,9 +157,16 @@ func main() {
 	if closer, ok := deps.signer.(interface{ Close() }); ok {
 		closer.Close()
 	}
-	if deps.keySigner != nil {
-		if err := deps.keySigner.Close(); err != nil {
-			logger.Errorf("Error closing key signer: %v", err)
+	if deps.intentSigner != nil {
+		if err := deps.intentSigner.Close(); err != nil {
+			logger.Errorf("Error closing intent signer: %v", err)
+		}
+	}
+	// txSigner falls back to the same instance as intentSigner when
+	// tx_signer is unconfigured; skip closing it twice.
+	if deps.txSigner != nil && deps.txSigner != deps.intentSigner {
+		if err := deps.txSigner.Close(); err != nil {
+			logger.Errorf("Error closing tx signer: %v", err)
 		}
 	}
 
@@ -215,11 +222,12 @@ func fetchAndLogDIAOracleConfig(ctx context.Context, diaV2Client *client.DIAOrac
 
 // dependencies holds all the service dependencies
 type dependencies struct {
-	oracle    interfaces.OracleReader
-	registry  *registry.Client
-	signer    interfaces.IntentSigner
-	keySigner keysigner.KeySigner
-	metrics   interfaces.MetricsCollector
+	oracle       interfaces.OracleReader
+	registry     *registry.Client
+	signer       interfaces.IntentSigner
+	intentSigner keysigner.KeySigner
+	txSigner     keysigner.KeySigner
+	metrics      interfaces.MetricsCollector
 }
 
 // createDependencies creates all the service dependencies
@@ -234,7 +242,18 @@ func createDependencies(cfg *config.Config) (*dependencies, error) {
 	logger.WithFields(map[string]interface{}{
 		"signing_backend": cfg.Attestor.SigningBackend.String(),
 		"signer_address":  keySigner.Address().Hex(),
-	}).Info("Key signer initialized")
+	}).Info("Intent signer initialized")
+
+	txSigner, err := keysigner.NewTxSigner(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create tx signer: %w", err)
+	}
+	if txSigner != keySigner {
+		logger.WithFields(map[string]interface{}{
+			"signing_backend": cfg.Attestor.TxSigner.SigningBackend.String(),
+			"signer_address":  txSigner.Address().Hex(),
+		}).Info("Tx signer initialized")
+	}
 
 	switch cfg.Oracle.ClientType {
 	case config.OracleClientTypeGuarded:
@@ -293,9 +312,12 @@ func createDependencies(cfg *config.Config) (*dependencies, error) {
 		return nil, fmt.Errorf("unsupported oracle client type: %s", cfg.Oracle.ClientType)
 	}
 
-	// Create registry client
+	// Create registry client. Uses txSigner (which falls back to keySigner
+	// when tx_signer is unconfigured) to sign/send the publish transaction;
+	// the on-chain registry authorizes by the EIP-712 intent signer address,
+	// not by msg.sender, so this account needs no on-chain authorization.
 	registryClient, err := registry.NewClient(
-		keySigner,
+		txSigner,
 		cfg.Registry.Address,
 		cfg.RPC.RegistryURLs,
 	)
@@ -313,10 +335,11 @@ func createDependencies(cfg *config.Config) (*dependencies, error) {
 	metricsCollector := metrics.NewPrometheusCollector()
 
 	return &dependencies{
-		oracle:    oracleClient,
-		registry:  registryClient,
-		signer:    eip712Signer,
-		keySigner: keySigner,
-		metrics:   metricsCollector,
+		oracle:       oracleClient,
+		registry:     registryClient,
+		signer:       eip712Signer,
+		intentSigner: keySigner,
+		txSigner:     txSigner,
+		metrics:      metricsCollector,
 	}, nil
 }

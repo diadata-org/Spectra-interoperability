@@ -164,3 +164,94 @@ func TestValidateSigningBackend_InvalidBackend(t *testing.T) {
 		t.Fatal("expected error for unsupported signing backend")
 	}
 }
+
+func TestValidateTxSigner_UnsetIsValid(t *testing.T) {
+	cfg := newValidTestConfig()
+	// cfg.Attestor.TxSigner is left zero-valued (SigningBackend == "").
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected tx_signer unset to be valid (falls back to primary signer), got: %v", err)
+	}
+}
+
+func TestValidateTxSigner_PrivateKeyValid(t *testing.T) {
+	cfg := newValidTestConfig()
+	cfg.Attestor.TxSigner.SigningBackend = SigningBackendPrivateKey
+	cfg.Attestor.TxSigner.PrivateKey = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected valid tx_signer privatekey config to pass, got: %v", err)
+	}
+}
+
+func TestValidateTxSigner_PrivateKeyMissing(t *testing.T) {
+	cfg := newValidTestConfig()
+	cfg.Attestor.TxSigner.SigningBackend = SigningBackendPrivateKey
+	cfg.Attestor.TxSigner.PrivateKey = ""
+
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("expected error when tx_signer.signing_backend=privatekey but private_key is empty")
+	}
+}
+
+func TestValidateTxSigner_PKCS11MissingPIN(t *testing.T) {
+	cfg := newValidTestConfig()
+	cfg.Attestor.TxSigner.SigningBackend = SigningBackendPKCS11
+	cfg.Attestor.TxSigner.PKCS11.ModulePath = "/usr/lib/softhsm/libsofthsm2.so"
+	cfg.Attestor.TxSigner.PKCS11.TokenLabel = "tx-test"
+	cfg.Attestor.TxSigner.PKCS11.KeyLabel = "tx-test-key"
+
+	os.Unsetenv(TxSignerPKCS11PINEnvVar)
+
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("expected error when tx_signer PKCS11 PIN env var is not set")
+	}
+}
+
+func TestValidateTxSigner_PKCS11ValidWithPrimaryPKCS11(t *testing.T) {
+	cfg := newValidTestConfig()
+	// Primary signer uses pkcs11.
+	cfg.Attestor.PrivateKey = ""
+	cfg.Attestor.SigningBackend = SigningBackendPKCS11
+	cfg.Attestor.PKCS11.ModulePath = "/usr/lib/softhsm/libsofthsm2.so"
+	cfg.Attestor.PKCS11.TokenLabel = "intent-test"
+	cfg.Attestor.PKCS11.KeyLabel = "intent-test-key"
+	t.Setenv(PKCS11PINEnvVar, "1234")
+
+	// tx_signer uses a distinct pkcs11 token/PIN.
+	cfg.Attestor.TxSigner.SigningBackend = SigningBackendPKCS11
+	cfg.Attestor.TxSigner.PKCS11.ModulePath = "/usr/lib/softhsm/libsofthsm2.so"
+	cfg.Attestor.TxSigner.PKCS11.TokenLabel = "tx-test"
+	cfg.Attestor.TxSigner.PKCS11.KeyLabel = "tx-test-key"
+	t.Setenv(TxSignerPKCS11PINEnvVar, "5678")
+
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected primary=pkcs11 + tx_signer=pkcs11 (different tokens) to be valid, got: %v", err)
+	}
+}
+
+func TestValidateTxSigner_PrivateKeyWithPrimaryPKCS11(t *testing.T) {
+	cfg := newValidTestConfig()
+	// Primary signer uses pkcs11, tx_signer uses a plain hex key — mixed backends.
+	cfg.Attestor.PrivateKey = ""
+	cfg.Attestor.SigningBackend = SigningBackendPKCS11
+	cfg.Attestor.PKCS11.ModulePath = "/usr/lib/softhsm/libsofthsm2.so"
+	cfg.Attestor.PKCS11.TokenLabel = "intent-test"
+	cfg.Attestor.PKCS11.KeyLabel = "intent-test-key"
+	t.Setenv(PKCS11PINEnvVar, "1234")
+
+	cfg.Attestor.TxSigner.SigningBackend = SigningBackendPrivateKey
+	cfg.Attestor.TxSigner.PrivateKey = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("expected primary=pkcs11 + tx_signer=privatekey (mixed backends) to be valid, got: %v", err)
+	}
+}
+
+func TestValidateTxSigner_InvalidBackend(t *testing.T) {
+	cfg := newValidTestConfig()
+	cfg.Attestor.TxSigner.SigningBackend = SigningBackend("kms")
+
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("expected error for unsupported tx_signer signing backend")
+	}
+}

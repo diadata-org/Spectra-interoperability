@@ -1,0 +1,80 @@
+# Attestor image with PKCS#11/HSM signing support (SoftHSM, AWS CloudHSM).
+#
+# Differs from the default Dockerfile in three ways that PKCS#11 requires:
+#   1. CGO_ENABLED=1 with a real C toolchain — github.com/miekg/pkcs11 uses cgo
+#      to dlopen the PKCS#11 module and call into it; a CGO_ENABLED=0 build
+#      silently links against stub symbols and fails at runtime, not build time.
+#   2. glibc-based base (not Alpine/musl) — AWS CloudHSM's Client SDK 5 ships
+#      only as .rpm/.deb packages built against glibc; there is no musl build.
+#   3. Amazon Linux 2023 specifically — the exact distro already verified
+#      end-to-end against a real CloudHSM cluster (see docs/pkcs11-hsm-setup.md).
+#      Ubuntu 22.04/24.04 is also officially supported by CloudHSM SDK 5 if a
+#      different base is needed, but has not been verified against this code.
+
+# Build stage
+FROM amazonlinux:2023 AS builder
+
+RUN yum install -y golang gcc make git && yum clean all
+
+WORKDIR /
+
+# Copy shared dependencies first
+COPY pkg ./pkg
+COPY go.mod go.sum ./
+
+WORKDIR /app
+
+COPY services/attestor/go.mod services/attestor/go.sum ./
+
+RUN go mod download
+
+COPY services/attestor .
+
+RUN CGO_ENABLED=1 GOOS=linux go build -o attestor .
+
+# Final stage
+FROM amazonlinux:2023
+
+RUN yum install -y wget ca-certificates shadow-utils && yum clean all
+
+# Install the CloudHSM Client SDK 5 PKCS#11 library.
+# Pin a specific version in production rather than "-latest" so image builds
+# are reproducible; check https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-library-install.html
+# for the current package URL and available versions. Both x86_64 and
+# aarch64 (e.g. Graviton) builds are published under EL9.
+RUN ARCH=$(uname -m) \
+    && wget -q "https://s3.amazonaws.com/cloudhsmv2-software/CloudHsmClient/EL9/cloudhsm-pkcs11-latest.el9.${ARCH}.rpm" \
+    && yum install -y "./cloudhsm-pkcs11-latest.el9.${ARCH}.rpm" \
+    && rm -f "./cloudhsm-pkcs11-latest.el9.${ARCH}.rpm"
+
+# customerCA.crt and the HSM IP configuration are cluster-specific and must
+# NOT be baked into the image (the same image should work across
+# dev/staging/prod clusters). Mount them at runtime instead:
+#   - customerCA.crt -> /opt/cloudhsm/etc/customerCA.crt
+#   - run `configure-pkcs11 -a <HSM-IP...>` (or mount a pre-populated
+#     /opt/cloudhsm/etc/cloudhsm-pkcs11.cfg directly) before starting attestor
+# See docker-entrypoint-pkcs11.sh for how this is wired up.
+
+RUN groupadd -g 1000 attestor && \
+    useradd -u 1000 -g attestor -s /sbin/nologin attestor
+
+WORKDIR /app
+
+COPY --from=builder /app/attestor .
+COPY --from=builder /app/config.yaml.example ./config.yaml
+COPY services/attestor/docker-entrypoint-pkcs11.sh /usr/local/bin/docker-entrypoint-pkcs11.sh
+
+RUN chmod +x /usr/local/bin/docker-entrypoint-pkcs11.sh && \
+    chown -R attestor:attestor /app
+
+# CloudHSM's client needs to read/write under /opt/cloudhsm/etc at startup
+# (customerCA.crt, cloudhsm-pkcs11.cfg) — grant the attestor user access.
+RUN chown -R attestor:attestor /opt/cloudhsm/etc
+
+USER attestor
+
+EXPOSE 8080 8081
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint-pkcs11.sh"]
+
+CMD ["-config", "/app/config.yaml"]

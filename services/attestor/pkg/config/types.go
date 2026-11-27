@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"time"
 )
 
 type AttestorMode string
@@ -85,10 +84,10 @@ func ParseSigningBackend(s string) (SigningBackend, error) {
 }
 
 // PKCS11Config holds PKCS#11 (e.g. SoftHSM) signing backend configuration.
-// The PIN is deliberately not a field here: it is read exclusively from the
-// ATTESTOR_ATTESTOR_PKCS11_PIN environment variable at the point of use, so
-// it never round-trips through YAML/mapstructure or gets logged as part of
-// a config dump.
+// The PIN is deliberately not a field here: it is read exclusively from an
+// environment variable at the point of use (see PKCS11PINEnvVar and
+// TxSignerPKCS11PINEnvVar), so it never round-trips through YAML/mapstructure
+// or gets logged as part of a config dump.
 type PKCS11Config struct {
 	ModulePath string `mapstructure:"module_path"`
 	TokenLabel string `mapstructure:"token_label"`
@@ -103,38 +102,13 @@ type PKCS11Config struct {
 	MaxSessions    int    `mapstructure:"max_sessions"`
 }
 
-// AttestorConfig holds attestor-specific configuration
-type AttestorConfig struct {
-	PrivateKey          string        `mapstructure:"private_key"`
-	Symbols             []string      `mapstructure:"symbols"`
-	PollingTime         time.Duration `mapstructure:"polling_time"`
-	BatchMode           bool          `mapstructure:"batch_mode"`
-	IntentType          string        `mapstructure:"intent_type"`
-	IntentVersion       string        `mapstructure:"intent_version"`
-	DeviationTrigger    bool          `mapstructure:"deviation_trigger"`
-	DeviationThreshold  int           `mapstructure:"deviation_threshold"`
-	ForceUpdateInterval time.Duration `mapstructure:"force_update_interval"`
-}
-
-// OracleConfig holds oracle configuration
-type OracleConfig struct {
-	Address    string           `mapstructure:"address"`
-	ClientType OracleClientType `mapstructure:"client_type"`
-}
-
-// RegistryConfig holds registry configuration
-type RegistryConfig struct {
-	Address string `mapstructure:"address"`
-}
-
-// MetricsConfig holds metrics configuration
-type MetricsConfig struct {
-	Port int `mapstructure:"port"`
-}
-
-// LoggingConfig holds logging configuration
-type LoggingConfig struct {
-	Level string `mapstructure:"level"`
+// SignerConfig configures one ECDSA signing identity: either an in-memory
+// hex private key or a PKCS#11 (HSM) backed key. Used for both the primary
+// (intent) signer and the optional tx (relayer) signer.
+type SignerConfig struct {
+	SigningBackend SigningBackend `mapstructure:"signing_backend"`
+	PrivateKey     string         `mapstructure:"private_key"`
+	PKCS11         PKCS11Config   `mapstructure:"pkcs11"`
 }
 
 // APIConfig holds API server configuration

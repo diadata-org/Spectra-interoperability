@@ -8,31 +8,52 @@ import (
 	"github.com/diadata.org/Spectra-interoperability/services/attestor/pkg/config"
 )
 
-// New constructs a KeySigner from configuration, branching on
-// cfg.Attestor.SigningBackend.
+// New constructs the primary (intent) KeySigner from configuration,
+// branching on cfg.Attestor.SigningBackend.
 func New(cfg *config.Config) (KeySigner, error) {
-	switch cfg.Attestor.SigningBackend {
+	primary := config.SignerConfig{
+		SigningBackend: cfg.Attestor.SigningBackend,
+		PrivateKey:     cfg.Attestor.PrivateKey,
+		PKCS11:         cfg.Attestor.PKCS11,
+	}
+	return newFromSignerConfig(primary, config.PKCS11PINEnvVar)
+}
+
+// NewTxSigner constructs the tx (relayer) KeySigner from
+// cfg.Attestor.TxSigner. When TxSigner.SigningBackend is unset, it falls
+// back to the primary signer returned by New(cfg) — today's behavior of
+// signing and sending transactions with the same key, kept for backward
+// compatibility with deployments that don't configure tx_signer.
+func NewTxSigner(cfg *config.Config) (KeySigner, error) {
+	if cfg.Attestor.TxSigner.SigningBackend == "" {
+		return New(cfg)
+	}
+	return newFromSignerConfig(cfg.Attestor.TxSigner, config.TxSignerPKCS11PINEnvVar)
+}
+
+// newFromSignerConfig constructs a KeySigner from a SignerConfig, reading
+// the PKCS#11 PIN (if applicable) from pinEnvVar.
+func newFromSignerConfig(signer config.SignerConfig, pinEnvVar string) (KeySigner, error) {
+	switch signer.SigningBackend {
 	case config.SigningBackendPKCS11:
-		return newPKCS11KeySignerFromConfig(cfg)
+		return newPKCS11KeySignerFromConfig(signer.PKCS11, pinEnvVar)
 	case config.SigningBackendPrivateKey, "":
-		return NewHexKeySigner(cfg.Attestor.PrivateKey)
+		return NewHexKeySigner(signer.PrivateKey)
 	default:
-		return nil, fmt.Errorf("unsupported signing backend: %s", cfg.Attestor.SigningBackend)
+		return nil, fmt.Errorf("unsupported signing backend: %s", signer.SigningBackend)
 	}
 }
 
 // newPKCS11KeySignerFromConfig constructs a PKCS11KeySigner (shared module
-// implementation) from cfg.Attestor.PKCS11, reading the token PIN from
-// config.PKCS11PINEnvVar (the attestor's own PIN variable, kept for
-// deployment compatibility; the shared module's PKCS11_PIN convention is
-// not used here so config validation stays the single source of truth).
-func newPKCS11KeySignerFromConfig(cfg *config.Config) (*PKCS11KeySigner, error) {
-	pin := os.Getenv(config.PKCS11PINEnvVar)
+// implementation) from a PKCS11Config, reading the token PIN from pinEnvVar
+// (kept for deployment compatibility; the shared module's PKCS11_PIN
+// convention is not used here so config validation stays the single source
+// of truth).
+func newPKCS11KeySignerFromConfig(p11cfg config.PKCS11Config, pinEnvVar string) (*PKCS11KeySigner, error) {
+	pin := os.Getenv(pinEnvVar)
 	if pin == "" {
-		return nil, fmt.Errorf("pkcs11: %s environment variable is required", config.PKCS11PINEnvVar)
+		return nil, fmt.Errorf("pkcs11: %s environment variable is required", pinEnvVar)
 	}
-
-	p11cfg := cfg.Attestor.PKCS11
 
 	var keyID []byte
 	if p11cfg.KeyID != "" {
